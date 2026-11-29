@@ -65,9 +65,10 @@ infra/        Terraform for Cloudflare Access + Google
 
 ## Staying inside the free tier
 
-The Durable Object (and its SQLite database) has daily limits on the free plan: 100,000 requests and 100,000 rows written. The app is built to stay far below them:
+The Durable Object (and its SQLite database) has daily limits on the free plan: 100,000 requests, 5 million rows read and 100,000 rows written. Every row a query scans counts as a row read, not just the rows it returns. The app is built to stay far below them:
 
 - **Recipes never touch the database.** They're bundled with each deploy and held in memory by the Durable Object, which filters and pages them. There's no service worker or offline cache, so every phone always sees the current deploy.
+- **Prices are read from memory**: the price cache is loaded from SQLite once when the Durable Object starts, then kept up to date on every write. Recipe costs and the background price refresh never scan the table.
 - **Only household data is stored**: the list, item history, ratings, cooked log, week plan, ticked method steps and section order. Normal use is a few hundred writes a day.
 - **Few API calls**: recipe lists load 40 cards at a time; the list, week plan and catalog update over the live stream instead of polling.
 - **Failures degrade gracefully**: if writes are ever blocked, recipes still load and saving shows a clear message.

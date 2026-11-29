@@ -151,7 +151,8 @@ export const recipesRouter = router({
           (!input.source || recipeSource(r.sourceUrl).id === input.source),
       );
       const stats = loadStats(ctx.db, ctx.user.email);
-      let cards: (RecipeCard & { because?: string | null; missing?: number })[] = filtered.map((r) => toCard(r, stats, allRecipeCosts(ctx.db, ctx.store)));
+      const costs = allRecipeCosts(ctx.db, ctx.store);
+      let cards: (RecipeCard & { because?: string | null; missing?: number })[] = filtered.map((r) => toCard(r, stats, costs));
       if (input.favourites) cards = cards.filter((c) => (c.myStars ?? c.avgStars ?? 0) >= 4);
       let sorted: typeof cards;
       if (input.kind === "meal" && input.sort === "foryou") {
@@ -187,9 +188,10 @@ export const recipesRouter = router({
   /** Cards for specific recipes (the week plan, recipe names on the list). */
   cards: protectedProcedure.input(z.object({ slugs: z.array(z.string().max(200)).max(200) })).query(({ ctx, input }) => {
     const stats = loadStats(ctx.db, ctx.user.email);
+    const costs = allRecipeCosts(ctx.db, ctx.store);
     return input.slugs.flatMap((slug) => {
       const r = ctx.store.bySlug.get(slug);
-      return r ? [toCard(r, stats, allRecipeCosts(ctx.db, ctx.store))] : [];
+      return r ? [toCard(r, stats, costs)] : [];
     });
   }),
 
@@ -219,11 +221,12 @@ export const recipesRouter = router({
     try {
       const result = recommend(ctx.db, ctx.store, ctx.user.email, input?.limit ?? 12);
       const stats = loadStats(ctx.db, ctx.user.email);
+      const costs = allRecipeCosts(ctx.db, ctx.store);
       return {
         basedOn: result.basedOn,
         items: result.items.flatMap((i) => {
           const r = ctx.store.bySlug.get(i.slug);
-          return r ? [{ ...toCard(r, stats, allRecipeCosts(ctx.db, ctx.store)), because: i.because }] : [];
+          return r ? [{ ...toCard(r, stats, costs), because: i.because }] : [];
         }),
       };
     } catch (error) {

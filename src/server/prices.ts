@@ -83,17 +83,66 @@ async function compare(db: DB, item: string): Promise<{ data: PriceComparison; c
   };
 }
 
+/** priceCache key prefix. Versioned so results from earlier versions (IGA, or Coles hiccups) aren't reused. */
+const PRICE_VERSION = "v4:";
+
+/**
+ * An in-memory copy of one household's price cache. It's read from SQLite once when the
+ * Durable Object starts, then kept up to date by every write below. Recipe costs and the
+ * background refresh use it instead of scanning the table, because every scanned row
+ * counts towards the free plan's daily rows-read limit.
+ */
+export type PriceMemo = {
+  /** When each ingredient (by search key) was last priced. */
+  fetchedAt: Map<string, number>;
+  /** The best buy for each ingredient (by search key) that has one. */
+  cheapest: Map<string, Offer>;
+  /** Goes up on every write, so anything worked out from these prices knows to redo it. */
+  version: number;
+};
+const memos = new WeakMap<DB, PriceMemo>();
+
+function note(memo: PriceMemo, term: string, data: PriceComparison, fetchedAt: number) {
+  if (!term.startsWith(PRICE_VERSION)) return;
+  const key = term.slice(PRICE_VERSION.length);
+  memo.fetchedAt.set(key, fetchedAt);
+  if (data.cheapest) memo.cheapest.set(key, data.cheapest);
+  else memo.cheapest.delete(key);
+}
+
+/** This database's price cache, loaded on first use (one full read per Durable Object start). */
+export function priceMemo(db: DB): PriceMemo {
+  let memo = memos.get(db);
+  if (!memo) {
+    memo = { fetchedAt: new Map(), cheapest: new Map(), version: 0 };
+    for (const row of db.select().from(priceCache).all()) note(memo, row.term, row.data, row.fetchedAt);
+    memos.set(db, memo);
+  }
+  return memo;
+}
+
+/** Save a comparison, and update the in-memory copy if it's loaded. */
+function savePrice(db: DB, key: string, data: PriceComparison, fetchedAt: number) {
+  const term = `${PRICE_VERSION}${key}`;
+  db.insert(priceCache).values({ term, data, fetchedAt }).onConflictDoUpdate({ target: priceCache.term, set: { data, fetchedAt } }).run();
+  const memo = memos.get(db);
+  if (memo) {
+    note(memo, term, data, fetchedAt);
+    memo.version++;
+  }
+}
+
 /** Cached comparison for a list item, refreshed when older than a day. */
 export async function priceFor(db: DB, name: string): Promise<PriceComparison> {
-  // Versioned so results from earlier versions (IGA, or Coles hiccups) aren't reused.
-  const term = `v4:${searchKey(name)}`;
-  const cached = db.select().from(priceCache).where(eq(priceCache.term, term)).get();
+  // One row by key: cheaper than loading the whole cache for a single look-up.
+  const key = searchKey(name);
+  const cached = db.select().from(priceCache).where(eq(priceCache.term, `${PRICE_VERSION}${key}`)).get();
   if (cached && Date.now() - cached.fetchedAt < MAX_AGE_MS) return cached.data;
   const { data, complete } = await compare(db, name);
   if (data.offers.length) {
     // Both stores answered: keep it for a day. One store had a hiccup: keep it for 20 minutes, then retry.
     const fetchedAt = complete ? data.fetchedAt : data.fetchedAt - MAX_AGE_MS + PARTIAL_AGE_MS;
-    db.insert(priceCache).values({ term, data, fetchedAt }).onConflictDoUpdate({ target: priceCache.term, set: { data, fetchedAt } }).run();
+    savePrice(db, key, data, fetchedAt);
   }
   return data;
 }
@@ -107,16 +156,15 @@ const BACKGROUND_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
  * Returns false when everything is fresh. Called from the Durable Object alarm, a few a minute at most.
  */
 export async function refreshOneIngredientPrice(db: DB, names: string[]): Promise<boolean> {
-  const fetched = new Map(db.select({ term: priceCache.term, at: priceCache.fetchedAt }).from(priceCache).all().map((r) => [r.term, r.at]));
+  const fetched = priceMemo(db).fetchedAt;
   const stale = names.find((name) => {
-    const at = fetched.get(`v4:${searchKey(name)}`);
+    const at = fetched.get(searchKey(name));
     return at == null || Date.now() - at > BACKGROUND_MAX_AGE_MS;
   });
   if (!stale) return false;
-  const term = `v4:${searchKey(stale)}`;
   const { data, complete } = await compare(db, stale);
   // Remember even "no match" so the same ingredient isn't retried every few minutes.
   const fetchedAt = complete || data.offers.length ? data.fetchedAt : data.fetchedAt - BACKGROUND_MAX_AGE_MS + PARTIAL_AGE_MS;
-  db.insert(priceCache).values({ term, data, fetchedAt }).onConflictDoUpdate({ target: priceCache.term, set: { data, fetchedAt } }).run();
+  savePrice(db, searchKey(stale), data, fetchedAt);
   return true;
 }
