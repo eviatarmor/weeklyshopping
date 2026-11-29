@@ -1,17 +1,14 @@
-import { desc, sql } from "drizzle-orm";
 import table from "../../content/ingredient-nutrition.json";
-import type { Offer, PriceComparison } from "@/shared/grocery";
+import type { Offer } from "@/shared/grocery";
 import { searchKey } from "@/shared/search";
 import { normalizeUnit } from "@/shared/units";
 import { gramsPerUnit, isMealKit, type IngredientInfo } from "@/shared/weights";
 import type { Context } from "./trpc";
 import type { ContentStore, StoreRecipe } from "./content-store";
-import { priceCache } from "./db/schema";
+import { priceMemo } from "./prices";
 
 type DB = Context["db"];
 const weights = table as Record<string, IngredientInfo>;
-/** priceCache key prefix used by prices.ts. */
-const PRICE_VERSION = "v4:";
 
 export type RecipeCost = { perServe: number; priced: number; of: number };
 
@@ -24,26 +21,6 @@ export function densityFromTable(name: string): number | null {
   if (!g) return null;
   const density = g.ml ?? (g.tbsp != null ? g.tbsp / 20 : g.tsp != null ? g.tsp / 5 : g.cup != null ? g.cup / 250 : null);
   return density != null && density > 0 && density < 3 ? Math.round(density * 1000) / 1000 : null;
-}
-
-/** Best buy per ingredient name (from cached price comparisons), rebuilt when the cache changes. */
-let index: { stamp: string; offers: Map<string, Offer> } | null = null;
-function priceIndex(db: DB): Map<string, Offer> {
-  const stamp = db
-    .select({ n: sql<number>`count(*)`, last: sql<number>`max(${priceCache.fetchedAt})` })
-    .from(priceCache)
-    .get();
-  const key = `${stamp?.n}:${stamp?.last}`;
-  if (index?.stamp === key) return index.offers;
-  const offers = new Map<string, Offer>();
-  for (const row of db.select().from(priceCache).orderBy(desc(priceCache.fetchedAt)).all()) {
-    if (!row.term.startsWith(PRICE_VERSION)) continue;
-    const best = (row.data as PriceComparison).cheapest;
-    if (best) offers.set(row.term.slice(PRICE_VERSION.length), best);
-  }
-  index = { stamp: key, offers };
-  costs = null;
-  return offers;
 }
 
 /**
@@ -81,11 +58,19 @@ export function recipeCost(recipe: StoreRecipe, offers: Map<string, Offer>): Rec
   return { perServe: Math.round((estimate / recipe.servings) * 100) / 100, priced, of: lines.length };
 }
 
-let costs: Map<string, RecipeCost | null> | null = null;
-/** Costs for every meal, cached until prices change. */
+/** Costs for every meal, per household database, and the price version they were worked out from. */
+const costCache = new WeakMap<DB, { version: number; costs: Map<string, RecipeCost | null> }>();
+
+/**
+ * Costs for every meal, cached until a price changes. Works from the in-memory price cache,
+ * so it reads no rows once that's loaded. Call it once per request, not once per recipe.
+ */
 export function allRecipeCosts(db: DB, store: ContentStore): Map<string, RecipeCost | null> {
-  const offers = priceIndex(db);
-  if (!costs) costs = new Map(store.recipes.filter((r) => r.kind === "meal").map((r) => [r.slug, recipeCost(r, offers)]));
+  const prices = priceMemo(db);
+  const cached = costCache.get(db);
+  if (cached?.version === prices.version) return cached.costs;
+  const costs = new Map(store.recipes.filter((r) => r.kind === "meal").map((r) => [r.slug, recipeCost(r, prices.cheapest)]));
+  costCache.set(db, { version: prices.version, costs });
   return costs;
 }
 
