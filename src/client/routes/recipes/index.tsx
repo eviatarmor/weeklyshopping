@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
 import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
 import { Clock, Search } from "lucide-react";
 import { z } from "zod";
@@ -52,6 +52,7 @@ function RecipesPage() {
   const trpc = useTRPC();
   const search = Route.useSearch();
   const navigate = Route.useNavigate();
+  const router = useRouter();
   const kind = search.kind ?? "meal";
   const sort = search.sort ?? "top";
   const { tag, source, type } = search;
@@ -63,6 +64,9 @@ function RecipesPage() {
   const [editingKitchen, setEditingKitchen] = useState(false);
   useEffect(() => {
     const id = setTimeout(() => {
+      // Navigated away before the timer fired (this page can stay mounted until the next one
+      // renders): don't pull the user back to the recipes.
+      if (!/^\/recipes\/?$/.test(router.state.location.pathname)) return;
       if ((search.q ?? "") !== text) setSearch({ q: text || undefined });
     }, 250);
     return () => clearTimeout(id);
